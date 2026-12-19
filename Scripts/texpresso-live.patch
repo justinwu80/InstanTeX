@@ -1,0 +1,1080 @@
+diff --git a/src/common/tectonic_provider.c b/src/common/tectonic_provider.c
+index 886bc25..1cac600 100644
+--- a/src/common/tectonic_provider.c
++++ b/src/common/tectonic_provider.c
+@@ -318,7 +318,9 @@ static const char *tt16_get_file_path(const char *name)
+     return result_path;
+   }
+ 
+-  do_abortf("tectonic provider: cannot load %s, skipping\n", name);
++  // Report the file as missing. TeX shows a recoverable "file not found"
++  // error, for example when the bundle cannot be downloaded offline.
++  fprintf(stderr, "tectonic provider: cannot load %s, skipping\n", name);
+   return NULL;
+ }
+ 
+diff --git a/src/dvi/dvi_prim.c b/src/dvi/dvi_prim.c
+index 92548a0..3ecfaed 100644
+--- a/src/dvi/dvi_prim.c
++++ b/src/dvi/dvi_prim.c
+@@ -351,7 +351,14 @@ void dvi_exec_xdvglyphs(fz_context *ctx, dvi_context *dc, dvi_state *st, fixed_t
+         int32_t v = dy ? sv + dy[i].value : sv;
+         fz_matrix ctm =
+             fz_pre_scale(fz_pre_translate(st->gs.ctm, h * ds, -v * ds), fs, fs);
+-        fz_show_glyph(ctx, text, font, ctm, glyphs[i], 0, 0, 0, FZ_BIDI_LTR,
++        int unicode = char_count == num_glyphs ? chars[i] : 0;
++        if (!unicode)
++        {
++          char name[128] = {0};
++          fz_get_glyph_name(ctx, font, glyphs[i], name, sizeof(name));
++          unicode = fz_unicode_from_glyph_name(name);
++        }
++        fz_show_glyph(ctx, text, font, ctm, glyphs[i], unicode, 0, 0, FZ_BIDI_LTR,
+                       FZ_LANG_UNSET);
+       }
+     }
+diff --git a/src/engine/Makefile b/src/engine/Makefile
+index d6762d3..4485287 100644
+--- a/src/engine/Makefile
++++ b/src/engine/Makefile
+@@ -13,7 +13,7 @@ ifeq ($(UNAME), Darwin)
+ BREW=$(shell brew --prefix)
+ BREW_ICU4C=$(shell brew --prefix icu4c)
+ 
+-CSYSFLAGS=-DXETEX_MAC -I $(BREW)/include -I $(BREW_ICU4C)/include -fno-common
++CSYSFLAGS=-DXETEX_MAC -I $(BREW_ICU4C)/include -I $(BREW)/include -fno-common
+ LDSYSFLAGS=-L $(BREW_ICU4C)/lib -licuuc -framework Foundation -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework AppKit
+ PKGSYS=
+ OBJSYS=$(BUILD)/layout/xetex-XeTeXFontMgr_Mac.o
+diff --git a/src/engine/engine/xetex-shipout.c b/src/engine/engine/xetex-shipout.c
+index 47f0670..60e197f 100644
+--- a/src/engine/engine/xetex-shipout.c
++++ b/src/engine/engine/xetex-shipout.c
+@@ -288,6 +288,7 @@ done:
+     ttstub_output_flush(rust_stdout);
+     flush_node_list(p);
+     synctex_teehs();
++    ttstub_output_page_complete();
+ }
+ 
+ 
+diff --git a/src/engine/include/tectonic_bridge_core.h b/src/engine/include/tectonic_bridge_core.h
+index e5e15d7..36a0bed 100644
+--- a/src/engine/include/tectonic_bridge_core.h
++++ b/src/engine/include/tectonic_bridge_core.h
+@@ -232,6 +232,7 @@ int ttstub_output_putc(rust_output_handle_t handle, int c);
+ size_t ttstub_output_write(rust_output_handle_t handle, const char *data, size_t len);
+ PRINTF_FUNC(2,3) int ttstub_fprintf(rust_output_handle_t handle, const char *format, ...);
+ int ttstub_output_flush(rust_output_handle_t handle);
++void ttstub_output_page_complete(void);
+ int ttstub_output_close(rust_output_handle_t handle);
+ 
+ rust_input_handle_t ttstub_input_open(char const *path, ttbc_file_format format, int is_gz);
+diff --git a/src/engine/main/main.c b/src/engine/main/main.c
+index 333408e..b841cad 100644
+--- a/src/engine/main/main.c
++++ b/src/engine/main/main.c
+@@ -617,6 +617,12 @@ int ttstub_output_flush(ttbc_output_handle_t *handle)
+     return fflush(output_as_file(handle));
+ }
+ 
++void ttstub_output_page_complete(void)
++{
++  if (texpresso)
++    txp_page_complete(texpresso);
++}
++
+ int ttstub_output_close(ttbc_output_handle_t *handle)
+ {
+   if (texpresso)
+diff --git a/src/engine/main/texpresso_protocol.c b/src/engine/main/texpresso_protocol.c
+index 3096732..42357f9 100644
+--- a/src/engine/main/texpresso_protocol.c
++++ b/src/engine/main/texpresso_protocol.c
+@@ -34,6 +34,7 @@ enum tag
+   T_SIZE = FOURCC('S', 'I', 'Z', 'E'),
+   T_SPIC = FOURCC('S', 'P', 'I', 'C'),
+   T_APND = FOURCC('A', 'P', 'N', 'D'),
++  T_PEND = FOURCC('P', 'E', 'N', 'D'),
+   T_MTIM = FOURCC('M', 'T', 'I', 'M'),
+ };
+ 
+@@ -415,6 +416,16 @@ void txp_flush(txp_client *io)
+   txp_io_flush(io);
+ }
+ 
++void txp_page_complete(txp_client *io)
++{
++  txp_io_send_tag(io, T_PEND);
++  enum tag response = txp_io_recv_tag(io);
++  if (response == T_FORK)
++    txp_fork(io);
++  else if (response != T_DONE)
++    panic_tag(response);
++}
++
+ // File mtime
+ uint32_t txp_mtime(txp_client *io, txp_file_id file)
+ {
+diff --git a/src/engine/main/texpresso_protocol.h b/src/engine/main/texpresso_protocol.h
+index dd403db..d93b9e6 100644
+--- a/src/engine/main/texpresso_protocol.h
++++ b/src/engine/main/texpresso_protocol.h
+@@ -66,6 +66,7 @@ void txp_bump_generation(txp_client *client);
+ 
+ // Flush all operations
+ void txp_flush(txp_client *client);
++void txp_page_complete(txp_client *client);
+ 
+ // Open a file
+ char *txp_open(txp_client *client, txp_file_id file, const char *path, enum txp_file_kind kind, enum txp_open_mode mode);
+diff --git a/src/frontend/driver.c b/src/frontend/driver.c
+index 9337b08..0ff94ab 100644
+--- a/src/frontend/driver.c
++++ b/src/frontend/driver.c
+@@ -158,6 +158,9 @@ int main(int argc, const char **argv)
+   bool use_texlive = 0;
+   bool initialize_only = 0;
+   bool stream_mode = 0;
++  bool instantex_preview = 0;
++  bool instantex_rows = 0;
++  bool instantex_continuous = 0;
+ 
+   int inclusion_path_size = 1;
+   for (int i = 1; i < argc; i++)
+@@ -201,6 +204,19 @@ int main(int argc, const char **argv)
+       {
+         stream_mode = 1;
+       }
++      else if (strcmp(arg, "-instantex-preview") == 0)
++      {
++        instantex_preview = 1;
++        protocol = EDITOR_JSON;
++      }
++      else if (strcmp(arg, "-instantex-rows") == 0)
++      {
++        instantex_rows = 1;
++      }
++      else if (strcmp(arg, "-instantex-continuous") == 0)
++      {
++        instantex_continuous = 1;
++      }
+       else
+       {
+         fprintf(stderr, "[error] Unknown option %s\n", arg);
+@@ -289,6 +305,8 @@ int main(int argc, const char **argv)
+   bool init = 0;
+ 
+   //Initialize SDL
++  if (instantex_preview)
++    SDL_setenv("SDL_VIDEODRIVER", "dummy", 1);
+   if (init == 0 && SDL_Init(SDL_INIT_VIDEO) < 0)
+   {
+     fprintf(stderr, "SDL could not initialize! SDL_Error: %s\n", SDL_GetError());
+@@ -310,7 +328,7 @@ int main(int argc, const char **argv)
+   window = SDL_CreateWindow(window_title,
+     SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+     700, 900,
+-    SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE
++    instantex_preview ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE
+   );
+ 
+   if (window == NULL)
+@@ -331,7 +349,8 @@ int main(int argc, const char **argv)
+   SDL_FreeSurface(logo);
+ 
+   SDL_Renderer *renderer;
+-  renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_PRESENTVSYNC | SDL_RENDERER_TARGETTEXTURE);
++  renderer = SDL_CreateRenderer(window, -1, instantex_preview ? SDL_RENDERER_SOFTWARE
++      : SDL_RENDERER_PRESENTVSYNC | SDL_RENDERER_TARGETTEXTURE);
+ 
+   struct persistent_state pstate = {
+       .initial = {0,},
+@@ -352,6 +371,9 @@ int main(int argc, const char **argv)
+       .use_texlive = use_texlive,
+       .initialize_only = initialize_only,
+       .stream_mode = stream_mode,
++      .instantex_preview = instantex_preview,
++      .instantex_rows = instantex_rows,
++      .instantex_continuous = instantex_continuous,
+       // In stream mode, start paused: editor primes the VFS before (resume).
+       .paused = stream_mode,
+       .rerun_enabled = false,
+diff --git a/src/frontend/driver.h b/src/frontend/driver.h
+index 17d2ff0..f53bc42 100644
+--- a/src/frontend/driver.h
++++ b/src/frontend/driver.h
+@@ -70,6 +70,9 @@ struct persistent_state {
+   const char *exe_path, *doc_path, *doc_name, *inclusion_path;
+ 
+   bool line_output, use_tectonic, use_texlive, initialize_only, stream_mode;
++  bool instantex_preview;
++  bool instantex_rows;
++  bool instantex_continuous;
+   bool paused;
+   bool rerun_enabled;
+   bool rerun_once_pending;
+diff --git a/src/frontend/editor.c b/src/frontend/editor.c
+index 6face98..58be992 100644
+--- a/src/frontend/editor.c
++++ b/src/frontend/editor.c
+@@ -207,6 +207,21 @@ bool editor_parse(fz_context *ctx,
+       goto arity;
+     *out = (struct editor_command){.tag = EDIT_NEXT_PAGE, .next_page = {}};
+   }
++  else if (strcmp(verb, "go-to-page") == 0)
++  {
++    if (len != 2 && len != 3)
++      goto arity;
++    val page = val_array_get(ctx, stack, command, 1);
++    if (!val_is_number(page))
++      goto arguments;
++    float number = val_number(ctx, page);
++    if (!(number >= 1 && number <= 100000))
++      goto arguments;
++    *out = (struct editor_command){.tag = EDIT_GO_TO_PAGE, .go_to_page = {
++      .number = (int)number,
++      .reveal = len == 2 || truth_value(ctx, stack, val_array_get(ctx, stack, command, 2)),
++    }};
++  }
+   else if (strcmp(verb, "move-window") == 0)
+   {
+     if (len != 5) goto arity;
+@@ -254,7 +269,7 @@ bool editor_parse(fz_context *ctx,
+   }
+   else if (strcmp(verb, "synctex-forward") == 0)
+   {
+-    if (len != 3)
++    if (len != 3 && len != 4)
+       goto arity;
+     val path = val_array_get(ctx, stack, command, 1);
+     val line = val_array_get(ctx, stack, command, 2);
+@@ -266,9 +281,29 @@ bool editor_parse(fz_context *ctx,
+             {
+                 .path = val_string(ctx, stack, path),
+                 .line = val_number(ctx, line),
++                .advance = len == 3 || truth_value(ctx, stack, val_array_get(ctx, stack, command, 3)),
+             },
+     };
+   }
++  else if (strcmp(verb, "synctex-backward") == 0)
++  {
++    if (len != 4)
++      goto arity;
++    val page = val_array_get(ctx, stack, command, 1);
++    val x = val_array_get(ctx, stack, command, 2);
++    val y = val_array_get(ctx, stack, command, 3);
++    if (!val_is_number(page) || !val_is_number(x) || !val_is_number(y))
++      goto arguments;
++    float number = val_number(ctx, page);
++    float px = val_number(ctx, x);
++    float py = val_number(ctx, y);
++    if (!(number >= 1 && number <= 100000 && px >= 0 && px <= 1 && py >= 0 && py <= 1))
++      goto arguments;
++    *out = (struct editor_command){
++        .tag = EDIT_SYNCTEX_BACKWARD,
++        .synctex_backward = {.page = (int)number - 1, .x = px, .y = py},
++    };
++  }
+   else if (strcmp(verb, "crop") == 0)
+   {
+     if (len != 1)
+@@ -320,6 +355,19 @@ bool editor_parse(fz_context *ctx,
+       goto arity;
+     *out = (struct editor_command){.tag = EDIT_RERUN_ONCE, .rerun_once = {}};
+   }
++  else if (strcmp(verb, "preview-scale") == 0)
++  {
++    // Pixels per PDF point for embedded preview frames.
++    if (len != 2)
++      goto arity;
++    val scale = val_array_get(ctx, stack, command, 1);
++    if (!val_is_number(scale))
++      goto arguments;
++    float value = val_number(ctx, scale);
++    if (!(value >= 0.25f && value <= 16.0f))
++      goto arguments;
++    *out = (struct editor_command){.tag = EDIT_PREVIEW_SCALE, .preview_scale = {.scale = value}};
++  }
+   else
+   {
+     fprintf(stderr, "[command] unknown verb: %s\n", verb);
+diff --git a/src/frontend/editor.h b/src/frontend/editor.h
+index 05fdd1c..0b7c933 100644
+--- a/src/frontend/editor.h
++++ b/src/frontend/editor.h
+@@ -24,10 +24,12 @@ enum EDITOR_COMMAND
+   EDIT_THEME,
+   EDIT_PREVIOUS_PAGE,
+   EDIT_NEXT_PAGE,
++  EDIT_GO_TO_PAGE,
+   EDIT_MOVE_WINDOW,
+   EDIT_RESCAN,
+   EDIT_STAY_ON_TOP,
+   EDIT_SYNCTEX_FORWARD,
++  EDIT_SYNCTEX_BACKWARD,
+   EDIT_MAP_WINDOW,
+   EDIT_UNMAP_WINDOW,
+   EDIT_CROP,
+@@ -37,6 +39,7 @@ enum EDITOR_COMMAND
+   EDIT_RESUME,
+   EDIT_RERUN,
+   EDIT_RERUN_ONCE,
++  EDIT_PREVIEW_SCALE,
+ };
+ 
+ struct editor_change
+@@ -91,6 +94,11 @@ struct editor_command
+     struct {
+     } next_page;
+ 
++    struct {
++      int number;
++      bool reveal;
++    } go_to_page;
++
+     struct {
+       float x, y, w, h;
+     } move_window;
+@@ -105,8 +113,14 @@ struct editor_command
+     struct {
+       const char *path;
+       int line;
++      bool advance;
+     } synctex_forward;
+ 
++    struct {
++      int page;
++      float x, y;
++    } synctex_backward;
++
+     struct {
+       float x, y, w, h;
+     } map_window;
+@@ -136,6 +150,10 @@ struct editor_command
+ 
+     struct {
+     } rerun_once;
++
++    struct {
++      float scale;
++    } preview_scale;
+   };
+ };
+ 
+diff --git a/src/frontend/engine_tex.c b/src/frontend/engine_tex.c
+index 5866b1b..c20bca9 100644
+--- a/src/frontend/engine_tex.c
++++ b/src/frontend/engine_tex.c
+@@ -56,6 +56,7 @@ typedef struct
+   int pid, fd;
+   int trace_len;
+   mark_t snap;
++  int snapshot_pages;
+ } process_t;
+ 
+ enum
+@@ -474,7 +475,7 @@ lookup_path(struct tex_engine *self, const char *path, char buf[1024], struct st
+ static bool need_snapshot(fz_context *ctx, struct tex_engine *self, int time)
+ {
+   // Fences are pending: don't snapshot now
+-  if (self->fence_pos != -1)
++  if (self->fence_pos != -1 || incdvi_page_count(self->dvi) > 0)
+     return 0;
+ 
+   int process = self->process_count - 1;
+@@ -487,7 +488,8 @@ static bool need_snapshot(fz_context *ctx, struct tex_engine *self, int time)
+     if (self->processes[process].trace_len == self->processes[process-1].trace_len)
+       return 0;
+ 
+-    last_time = self->trace[self->processes[process-1].trace_len - 1].time;
++    int previous_trace = self->processes[process-1].trace_len;
++    last_time = previous_trace ? self->trace[previous_trace - 1].time : 0;
+ 
+     // TODO Alternative
+     // Checking that some new event happened avoid entering an infinite fork
+@@ -525,6 +527,19 @@ static void answer_query(fz_context *ctx, struct tex_engine *self, query_t *q)
+   answer_t a;
+   switch (q->tag)
+   {
++    case Q_PEND:
++    {
++      const int pages = incdvi_page_count(self->dvi);
++      process_t *previous = self->process_count > 1 ? p - 1 : NULL;
++      /* The worker has flushed its consumed-input positions and the completed
++         page. Take the first checkpoint, then keep every third page to limit
++         forks and memory on long documents. Forking invalidates read-ahead. */
++      bool checkpoint = self->fence_pos == -1 && pages > 0 &&
++        (!previous || (pages >= previous->snapshot_pages + 3 && p->trace_len > previous->trace_len));
++      a.tag = checkpoint ? A_FORK : A_DONE;
++      channel_write_answer(self->c, p->fd, &a);
++      break;
++    }
+     case Q_OPRD:
+     case Q_OPWR:
+     {
+@@ -960,6 +975,7 @@ static void answer_query(fz_context *ctx, struct tex_engine *self, query_t *q)
+       self->process_count += 1;
+       process_t *p2 = get_process(self);
+       p->snap = log_snapshot(ctx, self->log);
++      p->snapshot_pages = incdvi_page_count(self->dvi);
+       p2->fd = q->chld.fd;
+       p2->pid = q->chld.pid;
+       p2->trace_len = p->trace_len;
+diff --git a/src/frontend/incdvi.c b/src/frontend/incdvi.c
+index 1f96d92..c90b641 100644
+--- a/src/frontend/incdvi.c
++++ b/src/frontend/incdvi.c
+@@ -178,10 +178,17 @@ void incdvi_page_dim(incdvi_t *d, fz_buffer *buf, int page, float *width, float
+   bool _landscape;
+   if (!landscape) landscape = &_landscape;
+   *landscape = 0;
+-  if (page < 0 || page >= incdvi_page_count(d)) abort();
+-  int bop = d->pages[page * 2];
+-  if (dvi_interp_bop(buf->data + bop, buf->len - bop, width, height, landscape) <= 0)
+-    abort();
++  // A page can be requested while the engine rewrites the DVI stream.
++  // Report a letter-sized blank page instead of killing the renderer.
++  if (page < 0 || page >= incdvi_page_count(d) ||
++      dvi_interp_bop(buf->data + d->pages[page * 2], buf->len - d->pages[page * 2],
++                     width, height, landscape) <= 0)
++  {
++    *width = 612;
++    *height = 792;
++    *landscape = 0;
++    return;
++  }
+   if (*landscape)
+   {
+     float tmp = *width;
+@@ -192,9 +199,12 @@ void incdvi_page_dim(incdvi_t *d, fz_buffer *buf, int page, float *width, float
+ 
+ void incdvi_render_page(fz_context *ctx, incdvi_t *d, fz_buffer *buf, int page, fz_device *dev)
+ {
+-  if (page < 0 || page >= incdvi_page_count(d)) abort();
++  if (page < 0 || page >= incdvi_page_count(d))
++    return;
+   int offset = d->pages[page * 2];
+   int eop = d->pages[page * 2 + 1];
++  if (offset < 0 || eop > (int)buf->len || offset > eop)
++    return;
+   incdvi_parse_fontdef(ctx, d, buf, offset);
+ 
+   dvi_context *dc = d->dc;
+@@ -203,7 +213,9 @@ void incdvi_render_page(fz_context *ctx, incdvi_t *d, fz_buffer *buf, int page,
+   while (offset < eop)
+   {
+     int ilen = dvi_instr_size(buf->data + offset, eop - offset, version);
+-    if (ilen <= 0) abort();
++    // Stop at a truncated instruction. The next frame repaints the page.
++    if (ilen <= 0)
++      break;
+     dvi_interp(ctx, dc, buf->data + offset);
+     offset += ilen;
+   }
+diff --git a/src/frontend/main.c b/src/frontend/main.c
+index c202294..a4f303c 100644
+--- a/src/frontend/main.c
++++ b/src/frontend/main.c
+@@ -99,6 +99,12 @@ enum ui_mouse_status {
+   UI_MOUSE_MOVE,
+ };
+ 
++typedef struct {
++  fz_pixmap *pixels;
++  int page;
++  float scale;
++} preview_frame;
++
+ typedef struct {
+   txp_engine *eng;
+   txp_renderer *doc_renderer;
+@@ -114,6 +120,13 @@ typedef struct {
+   uint32_t last_click_ticks;
+   enum ui_mouse_status mouse_status;
+   bool advancing;
++  bool sync_can_advance;
++  bool idle_convergence;
++  preview_frame frames[3];
++  float preview_scale;
++  bool reveal_page;
++  int reported_count;
++  bool reported_end;
+ } ui_state;
+ 
+ /* UI rendering */
+@@ -156,18 +169,22 @@ static bool need_advance(fz_context *ctx, ui_state *ui)
+   if (send(get_status, ui->eng) != DOC_RUNNING)
+     return false;
+ 
+-  if (send(is_finishing, ui->eng))
++  /* An idle reference pass can yield after a modest amount of work. Explicit
++     convergence, page jumps, and edits remain responsive in long documents. */
++  if (send(is_finishing, ui->eng) &&
++      (!ui->idle_convergence || send(page_count, ui->eng) < 20))
+     return true;
+ 
+-  int need = send(page_count, ui->eng) <= ui->page;
++  int target = ui->page + (pstate->instantex_continuous ? 1 : 0);
++  int need = send(page_count, ui->eng) <= target;
+ 
+   if (!need)
+   {
+     fz_buffer *buf;
+     synctex_t *stx = send(synctex, ui->eng, &buf);
+     need =
+-      (ui->need_synctex && synctex_page_count(stx) <= ui->page) ||
+-      synctex_has_target(stx);
++      (ui->need_synctex && synctex_page_count(stx) <= target) ||
++      (ui->sync_can_advance && synctex_has_target(stx));
+   }
+ 
+   return need;
+@@ -413,7 +430,7 @@ static bool poll_stdin(void)
+   fd.fd = STDIN_FILENO;
+   fd.events = POLLRDNORM;
+   fd.revents = 0;
+-  return (poll(&fd, 1, 0) == 1) && ((fd.revents & POLLRDNORM) != 0);
++  return (poll(&fd, 1, 0) == 1) && ((fd.revents & (POLLRDNORM | POLLHUP)) != 0);
+ }
+ 
+ static void wakeup_poll_thread(int poll_stdin_pipe[2], char c)
+@@ -781,7 +798,8 @@ static void interpret_change(struct persistent_state *ps,
+   int page_count = send(page_count, ui->eng);
+   int cursor = delayed_changes.cursor;
+ 
+-  if ((page_count == ui->page - 2 || page_count == ui->page - 1) &&
++  if (!ps->instantex_preview &&
++      (page_count == ui->page - 2 || page_count == ui->page - 1) &&
+       send(get_status, ui->eng) == DOC_RUNNING &&
+       delayed_changes.count < BUFFERED_OPS &&
+       cursor + plen + 1 + op->length <= BUFFERED_CHARS)
+@@ -917,12 +935,191 @@ static uint32_t convert_color(fz_context *ctx, vstack *stack, float frgb[3])
+   return (rgb[0] << 16) | (rgb[1] << 8) | (rgb[2]);
+ }
+ 
++// Trim unchanged rows from both ends. The receiver keeps the previous page.
++static fz_irect changed_rows(fz_context *ctx, fz_pixmap *first, fz_pixmap *second)
++{
++  fz_irect rect = fz_pixmap_bbox(ctx, second);
++  if (!first || fz_pixmap_width(ctx, first) != fz_pixmap_width(ctx, second) ||
++      fz_pixmap_height(ctx, first) != fz_pixmap_height(ctx, second))
++    return rect;
++
++  const unsigned char *a = fz_pixmap_samples(ctx, first);
++  const unsigned char *b = fz_pixmap_samples(ctx, second);
++  const int a_stride = fz_pixmap_stride(ctx, first);
++  const int b_stride = fz_pixmap_stride(ctx, second);
++  const int bytes = fz_pixmap_width(ctx, second) * fz_pixmap_components(ctx, second);
++  int top = 0, end = fz_pixmap_height(ctx, second);
++  while (top < end && !memcmp(a + top * a_stride, b + top * b_stride, bytes))
++    top++;
++  while (end > top && !memcmp(a + (end - 1) * a_stride, b + (end - 1) * b_stride, bytes))
++    end--;
++  rect.y1 = rect.y0 + end;
++  rect.y0 += top;
++  return rect;
++}
++
++// Character bounds use tenths of a pixel in the same top-left coordinate
++// space as the PNG. Each inner array is a line in reading order.
++static void append_preview_text(fz_context *ctx, fz_buffer *message, fz_display_list *display,
++                                float scale, fz_irect pixels)
++{
++  fz_stext_page *text = fz_new_stext_page_from_display_list(ctx, display, NULL);
++  fz_try(ctx)
++  {
++    fz_append_byte(ctx, message, '[');
++    bool first = true;
++    for (fz_stext_block *block = text->first_block; block; block = block->next)
++    {
++      if (block->type != FZ_STEXT_BLOCK_TEXT)
++        continue;
++      for (fz_stext_line *line = block->u.t.first_line; line; line = line->next)
++      {
++        if (!line->first_char)
++          continue;
++        if (!first)
++          fz_append_byte(ctx, message, ',');
++        first = false;
++        fz_append_byte(ctx, message, '[');
++        for (fz_stext_char *ch = line->first_char; ch; ch = ch->next)
++        {
++          fz_rect r = fz_rect_from_quad(ch->quad);
++          if (ch != line->first_char)
++            fz_append_byte(ctx, message, ',');
++          fz_append_printf(ctx, message, "%d,%d,%d,%d,%d", ch->c,
++              (int)((r.x0 * scale - pixels.x0) * 10), (int)((r.y0 * scale - pixels.y0) * 10),
++              (int)((r.x1 - r.x0) * scale * 10), (int)((r.y1 - r.y0) * scale * 10));
++        }
++        fz_append_byte(ctx, message, ']');
++      }
++    }
++    fz_append_string(ctx, message, "],");
++  }
++  fz_always(ctx)
++    fz_drop_stext_page(ctx, text);
++  fz_catch(ctx)
++    fz_rethrow(ctx);
++}
++
++static void send_preview_page(fz_context *ctx, ui_state *ui, int page, fz_display_list *display)
++{
++  preview_frame *frame = &ui->frames[pstate->instantex_continuous ? page % 3 : 0];
++  fz_rect bounds = fz_bound_display_list(ctx, display);
++  float longest_side = fz_max(bounds.x1 - bounds.x0, bounds.y1 - bounds.y0);
++  if (longest_side <= 0)
++    return;
++  // The editor requests pixels per point to match its zoom and display
++  // density. Cap the longest side so very large pages stay cheap to encode.
++  float scale = fz_min(ui->preview_scale, 6000.0f / longest_side);
++  fz_pixmap *pixmap = NULL;
++  fz_pixmap *strip = NULL;
++  fz_buffer *png = NULL;
++  fz_buffer *message = NULL;
++  fz_var(pixmap);
++  fz_var(strip);
++  fz_var(png);
++  fz_var(message);
++  fz_try(ctx)
++  {
++    pixmap = fz_new_pixmap_from_display_list(ctx, display, fz_scale(scale, scale), fz_device_rgb(ctx), 0);
++    fz_irect full = fz_pixmap_bbox(ctx, pixmap);
++    fz_irect rows = frame->page == page
++        ? changed_rows(ctx, frame->pixels, pixmap) : full;
++    if (rows.y1 > rows.y0)
++    {
++      message = fz_new_buffer(ctx, 1024);
++      if (pstate->instantex_continuous)
++      {
++        fz_append_printf(ctx, message, "[\"preview-frame\",%d,", page + 1);
++        append_preview_text(ctx, message, display, scale, full);
++        int offset = -1;
++        if (rows.y0 != full.y0 || rows.y1 != full.y1)
++        {
++          strip = fz_new_pixmap_from_pixmap(ctx, pixmap, &rows);
++          offset = rows.y0 - full.y0;
++        }
++        fz_append_printf(ctx, message, "%d,\"", offset);
++      }
++      else if (pstate->instantex_rows && (rows.y0 != full.y0 || rows.y1 != full.y1))
++      {
++        strip = fz_new_pixmap_from_pixmap(ctx, pixmap, &rows);
++        fz_append_printf(ctx, message, "[\"preview-rows\",%d,%d,\"", page + 1, rows.y0 - full.y0);
++      }
++      else
++        fz_append_printf(ctx, message, "[\"preview-page\",%d,\"", page + 1);
++      png = fz_new_buffer_from_pixmap_as_png(ctx, strip ? strip : pixmap, fz_default_color_params);
++      fz_append_base64_buffer(ctx, message, png, 0);
++      if (pstate->instantex_continuous)
++        // Report the scale in thousandths so the editor can lay pages out in
++        // points, independent of the render resolution.
++        fz_append_printf(ctx, message, "\",%d]\n", (int)(scale * 1000.0f + 0.5f));
++      else
++        fz_append_string(ctx, message, "\"]\n");
++      fwrite(message->data, 1, message->len, stdout);
++      fflush(stdout);
++      fz_drop_pixmap(ctx, frame->pixels);
++      frame->pixels = fz_keep_pixmap(ctx, pixmap);
++      frame->page = page;
++    }
++    frame->scale = scale;
++  }
++  fz_always(ctx)
++  {
++    fz_drop_buffer(ctx, message);
++    fz_drop_buffer(ctx, png);
++    fz_drop_pixmap(ctx, strip);
++    fz_drop_pixmap(ctx, pixmap);
++  }
++  fz_catch(ctx)
++  {
++    fprintf(stderr, "[preview] %s\n", fz_caught_message(ctx));
++  }
++}
++
+ static void display_page(struct persistent_state *ps, ui_state *ui)
+ {
+   fz_display_list *dl = send(render_page, ui->eng, ps->ctx, ui->page);
+-  txp_renderer_set_contents(ps->ctx, ui->doc_renderer, dl);
++  if (ps->instantex_preview)
++  {
++    send_preview_page(ps->ctx, ui, ui->page, dl);
++    if (ps->instantex_continuous)
++    {
++      int count = send(page_count, ui->eng);
++      bool end = send(get_status, ui->eng) == DOC_TERMINATED;
++      // If pages disappear, the editor evicts them too. A later reappearance
++      // needs a complete image even if its pixels match the old one.
++      if (end)
++      {
++        for (int i = 0; i < 3; ++i)
++          if (ui->frames[i].page >= count)
++          {
++            fz_drop_pixmap(ps->ctx, ui->frames[i].pixels);
++            ui->frames[i].pixels = NULL;
++          }
++      }
++      for (int page = ui->page - 1; page <= ui->page + 1; page += 2)
++      {
++        if (page < 0 || page >= count)
++          continue;
++        fz_display_list *nearby = send(render_page, ui->eng, ps->ctx, page);
++        send_preview_page(ps->ctx, ui, page, nearby);
++        fz_drop_display_list(ps->ctx, nearby);
++      }
++      if (ui->reveal_page || count != ui->reported_count || end != ui->reported_end)
++      {
++        printf("[\"preview-range\",%d,%d,%d]\n", count, end, ui->reveal_page ? ui->page + 1 : 0);
++        fflush(stdout);
++        ui->reported_count = count;
++        ui->reported_end = end;
++        ui->reveal_page = false;
++      }
++    }
++  }
++  else
++  {
++    txp_renderer_set_contents(ps->ctx, ui->doc_renderer, dl);
++    schedule_event(RENDER_EVENT);
++  }
+   fz_drop_display_list(ps->ctx, dl);
+-  schedule_event(RENDER_EVENT);
+ }
+ 
+ #if !SDL_VERSION_ATLEAST(2, 0, 16)
+@@ -1023,6 +1220,13 @@ static void interpret_command(struct persistent_state *ps,
+       next_page(ps->ctx, ui, 0);
+       break;
+ 
++    case EDIT_GO_TO_PAGE:
++      synctex_set_target(send(synctex, ui->eng, NULL), 0, NULL, 0);
++      ui->page = cmd.go_to_page.number - 1;
++      ui->reveal_page = cmd.go_to_page.reveal;
++      schedule_event(RELOAD_EVENT);
++      break;
++
+     case EDIT_MOVE_WINDOW:
+     {
+       float x = cmd.move_window.x, y = cmd.move_window.y,
+@@ -1083,12 +1287,32 @@ static void interpret_command(struct persistent_state *ps,
+       }
+       else
+       {
++        ui->sync_can_advance = cmd.synctex_forward.advance;
+         synctex_set_target(stx, ui->page, path, cmd.synctex_forward.line);
+         schedule_event(STDIN_EVENT);
+       }
+     }
+     break;
+ 
++    case EDIT_SYNCTEX_BACKWARD:
++    {
++      int page = cmd.synctex_backward.page;
++      preview_frame *frame = &ui->frames[ps->instantex_continuous ? page % 3 : 0];
++      if (!ps->instantex_preview || !frame->pixels || frame->page != page)
++        break;
++      fz_buffer *buf;
++      synctex_t *stx = send(synctex, ui->eng, &buf);
++      if (!stx || !buf)
++        break;
++      synctex_set_target(stx, 0, NULL, 0);
++      float scale = frame->scale * send(scale_factor, ui->eng);
++      fz_irect pixels = fz_pixmap_bbox(ps->ctx, frame->pixels);
++      float x = pixels.x0 + cmd.synctex_backward.x * (pixels.x1 - pixels.x0);
++      float y = pixels.y0 + cmd.synctex_backward.y * (pixels.y1 - pixels.y0);
++      synctex_scan(ps->ctx, stx, buf, ps->doc_path, page, x / scale, y / scale);
++    }
++    break;
++
+     case EDIT_CROP:
+     {
+       txp_renderer_config *config =
+@@ -1134,6 +1358,21 @@ static void interpret_command(struct persistent_state *ps,
+       fprintf(stderr, "[command] rerun-once: pending immediate pass\n");
+       schedule_event(SCAN_EVENT);
+       break;
++
++    case EDIT_PREVIEW_SCALE:
++      if (fabsf(cmd.preview_scale.scale - ui->preview_scale) < 0.001f)
++        break;
++      ui->preview_scale = cmd.preview_scale.scale;
++      // Cached frames have the old resolution. Send complete pages again.
++      for (int i = 0; i < 3; ++i)
++      {
++        fz_drop_pixmap(ps->ctx, ui->frames[i].pixels);
++        ui->frames[i].pixels = NULL;
++        ui->frames[i].page = -1;
++      }
++      fprintf(stderr, "[command] preview-scale %.3f\n", ui->preview_scale);
++      schedule_event(RELOAD_EVENT);
++      break;
+   }
+ }
+ 
+@@ -1179,6 +1418,14 @@ bool texpresso_main(struct persistent_state *ps)
+   ui_state raw_ui, *ui = &raw_ui;
+ 
+   ui->window = ps->window;
++  ui->advancing = false;
++  ui->sync_can_advance = true;
++  ui->idle_convergence = false;
++  memset(ui->frames, 0, sizeof(ui->frames));
++  ui->preview_scale = 2.0f;
++  ui->reveal_page = false;
++  ui->reported_count = 0;
++  ui->reported_end = false;
+ 
+   bool using_texlive = 0;
+ 
+@@ -1279,13 +1526,13 @@ bool texpresso_main(struct persistent_state *ps)
+ 
+   // Start watching stdin
+   int poll_stdin_pipe[2];
+-  if (pipe(poll_stdin_pipe) == -1)
++  if (!ps->instantex_preview && pipe(poll_stdin_pipe) == -1)
+   {
+     perror("pipe");
+     abort();
+   }
+ 
+-  SDL_Thread *poll_stdin_thread =
++  SDL_Thread *poll_stdin_thread = ps->instantex_preview ? NULL :
+     SDL_CreateThread(poll_stdin_thread_main, "poll_stdin_thread", poll_stdin_pipe);
+   bool stdin_eof = 0;
+   int rerun_count = 0;
+@@ -1309,8 +1556,6 @@ bool texpresso_main(struct persistent_state *ps)
+         break;
+       }
+ 
+-      fprintf(stderr, "stdin: %.*s\n", n, buffer);
+-
+       const char *ptr = buffer, *lim = buffer + n;
+       fz_try(ps->ctx)
+       {
+@@ -1334,9 +1579,12 @@ bool texpresso_main(struct persistent_state *ps)
+       }
+     }
+     if (n == 0) stdin_eof = 1;
++    if (ps->instantex_preview && stdin_eof)
++      break;
+ 
+     if (send(end_changes, ui->eng, ps->ctx))
+     {
++      ui->idle_convergence = false;
+       if (!ps->paused)
+         send(step, ui->eng, ps->ctx, true);
+       schedule_event(RELOAD_EVENT);
+@@ -1351,17 +1599,28 @@ bool texpresso_main(struct persistent_state *ps)
+       int after_page_count = send(page_count, ui->eng);
+       fflush(stdout);
+ 
++      if (ps->instantex_continuous && !advance && after_page_count > 0 &&
++          (after_page_count != ui->reported_count ||
++           (send(get_status, ui->eng) == DOC_TERMINATED) != ui->reported_end))
++        schedule_event(RELOAD_EVENT);
+       if (ui->page >= before_page_count && ui->page < after_page_count)
+         schedule_event(RELOAD_EVENT);
++      if (ui->page >= after_page_count && after_page_count > 0 &&
++          send(get_status, ui->eng) == DOC_TERMINATED)
++      {
++        ui->page = after_page_count - 1;
++        schedule_event(RELOAD_EVENT);
++      }
+ 
+       // Fire an on-demand rerun as soon as the engine is ready, regardless of
+       // idle state. Runs in the main body of the loop (not inside the idle
+       // wait) so it triggers even during active compilation cycles.
+       bool aux_ready = !send(is_finishing, ui->eng)
+                        && send(aux_dirty, ui->eng);
+-      if (ps->rerun_once_pending && aux_ready)
++      if (ps->rerun_once_pending && (aux_ready || ui->idle_convergence))
+       {
+         ps->rerun_once_pending = false;
++        ui->idle_convergence = false;
+         fprintf(stderr, "[rerun] on-demand: finishing pass\n");
+         send(start_finishing, ui->eng);
+         schedule_event(RELOAD_EVENT);
+@@ -1372,14 +1631,29 @@ bool texpresso_main(struct persistent_state *ps)
+       {
+         if (advance)
+           continue;
+-        if (!stdin_eof)
++        if (!ps->instantex_preview && !stdin_eof)
+           wakeup_poll_thread(poll_stdin_pipe, 'c');
+ 
+         bool rerun_eligible = ps->rerun_enabled
+                               && rerun_count < MAX_RERUNS
+-                              && aux_ready;
+-        if (rerun_eligible)
+-          has_event = SDL_WaitEventTimeout(&e, T_IDLE_MS);
++                              && aux_ready
++                              && (!ps->instantex_preview || after_page_count < 20);
++        int idle_ms = ps->instantex_preview ? 1500 : T_IDLE_MS;
++        if (ps->instantex_preview)
++        {
++          // The hidden renderer has no window input. Sleep until an editor
++          // command or a pending reference pass, avoiding SDL's idle polling.
++          if (SDL_HasEvents(SDL_FIRSTEVENT, SDL_LASTEVENT))
++            continue;
++          struct pollfd input = {.fd = STDIN_FILENO, .events = POLLIN};
++          int ready = poll(&input, 1, rerun_eligible ? idle_ms : -1);
++          if (ready > 0 || (ready < 0 && errno == EINTR))
++            continue;
++          if (ready < 0)
++            break;
++        }
++        else if (rerun_eligible)
++          has_event = SDL_WaitEventTimeout(&e, idle_ms);
+         else
+           has_event = SDL_WaitEvent(&e);
+         if (!has_event)
+@@ -1388,7 +1662,8 @@ bool texpresso_main(struct persistent_state *ps)
+           {
+             rerun_count++;
+             fprintf(stderr, "[rerun] idle %dms: finishing pass %d/%d\n",
+-                    T_IDLE_MS, rerun_count, MAX_RERUNS);
++                    idle_ms, rerun_count, MAX_RERUNS);
++            ui->idle_convergence = ps->instantex_preview;
+             send(start_finishing, ui->eng);
+             schedule_event(RELOAD_EVENT);
+             continue;
+@@ -1410,33 +1685,52 @@ bool texpresso_main(struct persistent_state *ps)
+             page >= 0 && page < send(page_count, ui->eng))
+         {
+           ui->page = page;
++          ui->reveal_page = !ui->sync_can_advance;
+           display_page(ps, ui);
+         }
+ 
+-        // FIXME: Scroll to point
+-        float f = send(scale_factor, ui->eng);
+-        fz_point p = fz_make_point(f * x, f * y);
+-        fz_point pt = txp_renderer_document_to_screen(ps->ctx, ui->doc_renderer, p);
+-        fprintf(stderr, "[synctex forward] position on screen: (%.02f, %.02f)\n",
+-                pt.x, pt.y);
+-        int w, h;
+-        txp_renderer_screen_size(ps->ctx, ui->doc_renderer, &w, &h);
+-        float margin_lo = h / 4.0;
+-        float margin_hi = h / 3.0;
+-
+-        txp_renderer_config *config =
+-            txp_renderer_get_config(ps->ctx, ui->doc_renderer);
+-
+-        float delta = 0.0;
+-        if (pt.y < margin_lo)
+-          delta = - pt.y + margin_hi;
+-        else if (pt.y >= h - margin_lo)
+-          delta = h - pt.y - margin_hi;
+-        fprintf(stderr, "[synctex forward] pan.y = %.02f + %.02f = %.02f\n",
+-                config->pan.y, delta, config->pan.y + delta);
+-        config->pan.y += delta;
+-        if (delta != 0.0)
+-          schedule_event(RENDER_EVENT);
++        if (ps->instantex_preview)
++        {
++          preview_frame *frame = &ui->frames[ps->instantex_continuous ? ui->page % 3 : 0];
++          if (ui->sync_can_advance && frame->pixels && frame->page == page)
++          {
++            float scale = frame->scale * send(scale_factor, ui->eng);
++            fz_irect pixels = fz_pixmap_bbox(ps->ctx, frame->pixels);
++            int width = pixels.x1 - pixels.x0;
++            int height = pixels.y1 - pixels.y0;
++            // Use integer coordinates so the JSON is independent of locale.
++            printf("[\"preview-sync\",%d,%d,%d,%d,%d]\n", page + 1,
++                   (int)(scale * x) - pixels.x0, (int)(scale * y) - pixels.y0, width, height);
++            fflush(stdout);
++          }
++        }
++        else
++        {
++          // FIXME: Scroll to point
++          float f = send(scale_factor, ui->eng);
++          fz_point p = fz_make_point(f * x, f * y);
++          fz_point pt = txp_renderer_document_to_screen(ps->ctx, ui->doc_renderer, p);
++          fprintf(stderr, "[synctex forward] position on screen: (%.02f, %.02f)\n",
++                  pt.x, pt.y);
++          int w, h;
++          txp_renderer_screen_size(ps->ctx, ui->doc_renderer, &w, &h);
++          float margin_lo = h / 4.0;
++          float margin_hi = h / 3.0;
++
++          txp_renderer_config *config =
++              txp_renderer_get_config(ps->ctx, ui->doc_renderer);
++
++          float delta = 0.0;
++          if (pt.y < margin_lo)
++            delta = - pt.y + margin_hi;
++          else if (pt.y >= h - margin_lo)
++            delta = h - pt.y - margin_hi;
++          fprintf(stderr, "[synctex forward] pan.y = %.02f + %.02f = %.02f\n",
++                  config->pan.y, delta, config->pan.y + delta);
++          config->pan.y += delta;
++          if (delta != 0.0)
++            schedule_event(RENDER_EVENT);
++        }
+       }
+     }
+ 
+@@ -1659,7 +1953,8 @@ bool texpresso_main(struct persistent_state *ps)
+           break;
+ 
+         case RENDER_EVENT:
+-          render(ps->ctx, ui);
++          if (!ps->instantex_preview)
++            render(ps->ctx, ui);
+           send(begin_changes, ui->eng, ps->ctx);
+           flush_changes(ps, ui);
+           if (send(end_changes, ui->eng, ps->ctx))
+@@ -1695,6 +1990,7 @@ bool texpresso_main(struct persistent_state *ps)
+     }
+   }
+ 
++  if (poll_stdin_thread)
+   {
+     int status = 0;
+     wakeup_poll_thread(poll_stdin_pipe, 'q');
+@@ -1716,6 +2012,8 @@ bool texpresso_main(struct persistent_state *ps)
+   if (ps->initial.display_list)
+     fz_keep_display_list(ps->ctx, ps->initial.display_list);
+ 
++  for (int i = 0; i < 3; i++)
++    fz_drop_pixmap(ps->ctx, ui->frames[i].pixels);
+   txp_renderer_free(ps->ctx, ui->doc_renderer);
+   send(destroy, ui->eng, ps->ctx);
+ 
+diff --git a/src/frontend/sprotocol.c b/src/frontend/sprotocol.c
+index ba71106..f7a257b 100644
+--- a/src/frontend/sprotocol.c
++++ b/src/frontend/sprotocol.c
+@@ -398,6 +398,9 @@ void log_query(FILE *f, query_t *r)
+     case Q_APND:
+       fprintf(f, "APND(%d, %d)\n", r->apnd.fid, r->apnd.size);
+       return;
++    case Q_PEND:
++      fprintf(f, "PEND\n");
++      return;
+     case Q_CLOS:
+       fprintf(f, "CLOS(%d)\n", r->clos.fid);
+       return;
+@@ -495,6 +498,8 @@ bool channel_read_query(channel_t *t, int fd, query_t *r)
+         r->apnd.buf = t->buf;
+         break;
+       }
++    case Q_PEND:
++      break;
+     case Q_CLOS:
+       {
+         r->clos.fid = read_u32(t, fd);
+diff --git a/src/frontend/sprotocol.h b/src/frontend/sprotocol.h
+index c987310..46e878b 100644
+--- a/src/frontend/sprotocol.h
++++ b/src/frontend/sprotocol.h
+@@ -54,6 +54,7 @@ enum query {
+   Q_OPWR = PACK('O','P','W','R'),
+   Q_READ = PACK('R','E','A','D'),
+   Q_APND = PACK('A','P','N','D'),
++  Q_PEND = PACK('P','E','N','D'),
+   Q_CLOS = PACK('C','L','O','S'),
+   Q_SIZE = PACK('S','I','Z','E'),
+   Q_MTIM = PACK('M','T','I','M'),

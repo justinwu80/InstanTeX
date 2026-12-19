@@ -1,0 +1,16 @@
+.DS_Store
+.agents/
+.codex/
+.build/
+dist/
+Vendor/texpresso/
+*.pdf
+*.aux
+*.log
+*.synctex.gz
+*.fls
+*.fdb_latexmk
+*.out
+.swiftpm/
+xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/

@@ -1,0 +1,32 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb}
+\usepackage{geometry}
+\geometry{margin=1in}
+
+\title{InstanTeX Live Preview}
+\author{Incremental \LaTeX}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\section{Welcome}
+InstanTeX drives \textbf{TeXpresso} so only the invalidated region of your document is re-rendered as you type---much faster than a full Overleaf compile cycle.
+
+\section{Try editing}
+Change this sentence and watch the preview update. Then tweak the equation:
+\[
+  \int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi}
+\]
+
+\subsection{A short list}
+\begin{itemize}
+  \item Live incremental rendering via TeXpresso
+  \item Full \texttt{latexmk} fallback for PDF export
+  \item SyncTeX between editor and preview
+\end{itemize}
+
+\section{Next steps}
+Start writing to see the preview update automatically.
+
+\end{document}
